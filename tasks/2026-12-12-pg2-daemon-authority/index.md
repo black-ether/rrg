@@ -1,8 +1,8 @@
 ---
 id: pg2-daemon-authority
-status: awaiting-evaluation
+status: active
 base: b56e680
-revision: 2
+revision: 3
 requests: [R1]
 evaluation: not-yet
 related: [shared-harness-runtime, pg1-harness-consolidation]
@@ -22,6 +22,10 @@ Done when: Daemon mode sends no resolved config and no fingerprints from the cli
   - [x] S2: Client daemon path stops resolving config and assembling the message; it sends selection names, question, host system prompt, target, document, and acquisition outputs. Daemon resolves at dispatch, assembles via gev-ai's builders, and reports the resolved provider/model in its first event; the client's `asking …` line uses the reported identity.
   - [x] S3: Remove the client-side freshness re-resolution in daemon mode (verify_fresh_before_dispatch's daemon call path) while leaving embedded mode's gate untouched; keep the daemon's checked load, selection block, and keyless-only enforcement.
   - [x] S4: Tests: daemon protocol/assembly unit tests, refusal probes (blocked, keyless) still zero-request, fixture harness byte-equivalence across all three context policies in embedded/cold/warm.
+- [ ] G4 (E2): Move the freshness recheck to dispatch; fix the test-helper endpoint derivation
+  - [ ] S1: Move recheck_fresh to immediately before driver.drive — after message assembly, control-thread setup, and driver construction — with the asking diagnostic after the successful recheck; correct the recheck comment to name only the fields freshness_change actually compares.
+  - [ ] S2: Correct daemon_socket_path in the tests to replicate production runtime-directory selection (absolute + private-directory + length checks, not socket existence); verify the stale-daemon compatibility test with XDG_RUNTIME_DIR unset and set to a valid private directory.
+  - [ ] S3: Targeted local verification, close out at awaiting-evaluation, push, submit CI without waiting; E3 covers only these two findings and CI.
 - [x] G3 (E1): Correct the PG2 contract surface — protocol version, host system-prompt field, daemon dispatch-time freshness | tests: gev-cli 150 pass + 2 ignored (bin), daemon integration 10/10, fixture harness equivalent in all modes (local)
   - [x] S1: Bump the daemon protocol VERSION to 2; deny unknown fields on Request and check the frame's version before deserializing so stale combinations refuse cleanly in both directions with zero provider requests; pin both stale directions with regression tests.
   - [x] S2: Add the required host system-prompt field to Request; the client sends its host prompt and the daemon passes it to the execution driver instead of hardcoding CLI_SYSTEM_PROMPT; pin a non-default prompt through an actual provider request.
