@@ -4,7 +4,7 @@ status: awaiting-evaluation
 base: b56e680
 revision: 3
 requests: [R1]
-evaluation: not-yet
+evaluation: accept
 related: [shared-harness-runtime, pg1-harness-consolidation]
 ---
 

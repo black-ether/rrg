@@ -345,3 +345,76 @@ log-directory resolution remains client-side. The freshness
 window is again established by code-order inspection; the unit
 seam proves the recheck logic, and placement is the open point,
 not the comparison itself.
+
+# E3 — 2026-12-12
+
+**Verdict** `accept`
+
+Final targeted re-evaluation of corrective group G4
+(implementation `ff05590`, handoff `2e119b0`), strictly limited to
+E2's two remaining findings. All previously verified E1/E2
+findings carry forward: sole configuration/context-policy
+authority, provider-request equivalence across all three policies
+with structured document and NEED retrieval, explicit selection
+and zero-request refusals, daemon-owned proxy routing, protocol
+version 2 stale-combination refusals in both directions,
+transported host system prompt, and the corrected help text.
+Broader equivalence testing was not repeated and no acceptance
+criteria were expanded.
+
+## Freshness recheck placement, refusal, slot and thread cleanup
+
+`recheck_fresh` now runs inside the execution scope, after
+message assembly, control-thread setup, and `Driver::new`,
+immediately before `driver.drive`; the `asking …` diagnostic is
+written only after it succeeds. That is the placement E2
+specified. The comparison comment now states exactly the fields
+`freshness_change` compares (selection block, provider, endpoint,
+auth, credential reference, model) with no overclaim.
+
+Refusal behavior verified black-box, not only by the unit seam:
+with a 28 MiB assembly payload widening the assembly window, a
+model edit (`model-a` → `model-b`) raced in after daemon
+resolution produced exactly
+`Failed("the model for 'Fixture' changed from model-a to model-b since the daemon resolved the configuration for this ask; nothing was sent")`
+followed by `Finished`, no `asking …` diagnostic, and **zero**
+provider requests. An immediate follow-up ask through the normal
+client was then served normally under `model-b` (exit 0, answer,
+one provider request) — the execution slot was released and the
+daemon remained healthy. By inspection the refused path also
+cleans up correctly in the error cases: `wait_for_worker` (no
+worker was started), driver and permit dropped, `done` set so the
+scoped control thread exits its 100 ms read loop and is joined at
+scope end; a failed `Failed`/`Finished` write still reaches the
+same permit drop and `done` store. The existing unit test
+`daemon_freshness_recheck_catches_changes_after_resolution`
+passes on the implementation revision.
+
+The residual window after the recheck (logger attachment inside
+`drive`, send setup) remains the same class embedded mode accepts
+after `verify_fresh_before_dispatch`, as recorded in E2.
+
+## Socket-path test helper under both XDG conditions
+
+`daemon_socket_path` now replicates production `endpoint()`
+selection exactly: `XDG_RUNTIME_DIR` when absolute, a private
+directory (owned, mode 0700), and the socket path fits; `/tmp`
+otherwise — never socket existence. The three protocol tests
+(`daemon_client_refuses_a_version_1_daemon_cleanly`,
+`daemon_refuses_a_version_1_request_frame_cleanly`,
+`daemon_executes_the_request_system_prompt`) pass 3/3 locally
+with `XDG_RUNTIME_DIR` unset and 3/3 with it set to a valid
+private 0700 directory — the condition that failed in E2's CI
+run and reproduced the failure locally before the fix.
+
+## CI
+
+Run 48985960939 verified directly: **12/12 jobs succeeded**
+(test, installer, lifecycle on Windows, Ubuntu, macOS 15, macOS
+15 Intel) at exact head
+`ff055902d6e76a8491760734d69f5f012ddaa48f`, conclusion success.
+[GitHub Actions run](https://github.com/black-ether/gev/actions/runs/48985960939)
+
+Production code was not modified and PG3 was not begun. User
+acceptance and any merge remain Jo's decision; status is left
+`awaiting-evaluation` for that call.
