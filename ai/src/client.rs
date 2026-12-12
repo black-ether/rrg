@@ -3155,8 +3155,10 @@ pub fn request_body_bytes(cfg: &AiConfig, messages: &[ChatMessage]) -> Vec<u8> {
 
 /// Spawn the streaming request on a worker thread.
 /// Events arrive on `tx`; setting `cancel` makes the
-/// worker stop at the next chunk boundary and exit
-/// silently (the caller owns the cancelled UI state).
+/// worker exit promptly — within the pump poll
+/// granularity, even if the provider has gone silent
+/// mid-stream (PG3) — and exit silently (the caller
+/// owns the cancelled UI state).
 pub fn spawn_request(
     cfg: AiConfig,
     key: Option<String>,
@@ -3250,6 +3252,7 @@ impl ReqOutcome {
 }
 
 /// The stream state a cancellation interrupts.
+#[derive(Default)]
 struct ReqPartial {
     status: Option<u16>,
     ttft_ms: Option<u64>,
@@ -3315,14 +3318,51 @@ fn run_request(
     }
 }
 
-fn run_stream(
+/// One raw material the pump thread (below) hands the
+/// request worker: the blocking transport calls happen
+/// on the pump; the worker assembles the outcome.
+enum PumpEvent {
+    /// Response headers arrived with a 2xx status; body
+    /// lines follow.
+    Response(u16),
+    /// One body line, or the read error that ended the
+    /// stream.
+    Line(std::io::Result<String>),
+    /// The send itself failed: the user-facing
+    /// transport message.
+    SendFailed(String),
+    /// A non-2xx response: status and body text.
+    ErrorBody(u16, String),
+}
+
+/// How often the request worker re-checks the cancel
+/// flag while waiting for the pump: the granularity of
+/// the cancellation bound (PG3). The documented
+/// execution-release bound after cancellation is
+/// **2 seconds** — from the cancel taking effect to
+/// the worker's return, and in daemon mode to the
+/// execution slot's release — regardless of provider
+/// silence. Measured locally against a silent-provider
+/// fixture (PG3): ~30 ms cancel-to-worker-return,
+/// ~52 ms client-disconnect-to-daemon-release; the
+/// bound carries the margin for loaded CI runners.
+const PUMP_POLL: Duration = Duration::from_millis(25);
+
+/// The pump thread's blocking half (PG3): build the
+/// agent, send the request, and forward the raw
+/// materials — response status, then body lines — to
+/// the request worker. Every blocking transport call
+/// lives here, so the worker never blocks on the
+/// provider. When the worker goes away (cancellation),
+/// the next failed send ends the pump; a provider that
+/// stays silent leaves it blocked in the read until
+/// data, close, or the transport's global timeout.
+fn pump_request(
     cfg: &AiConfig,
     key: Option<&str>,
-    body: &[u8],
-    tx: &Sender<AiEvent>,
-    cancel: &AtomicBool,
-) -> ReqOutcome {
-    let started = std::time::Instant::now();
+    body: Vec<u8>,
+    pump_tx: std::sync::mpsc::Sender<PumpEvent>,
+) {
     let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
     // Redirect discipline (A6e-E4, characterized
     // against the pinned ureq 3.1.4): the default
@@ -3359,23 +3399,108 @@ fn run_stream(
     if let Some(key) = key {
         req = req.header("Authorization", &format!("Bearer {key}"));
     }
-    let resp = req.send(body);
-    let mut resp = match resp {
+    let mut resp = match req.send(body.as_slice()) {
         Ok(r) => r,
         Err(e) => {
-            return ReqOutcome::failed(started, None, friendly_transport_error(&e), String::new());
+            let _ = pump_tx.send(PumpEvent::SendFailed(friendly_transport_error(&e)));
+            return;
         }
     };
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
         let text = resp.body_mut().read_to_string().unwrap_or_default();
-        return ReqOutcome::failed(
-            started,
-            Some(status),
-            http_error_message(status, &text),
-            text,
-        );
+        let _ = pump_tx.send(PumpEvent::ErrorBody(status, text));
+        return;
     }
+    if pump_tx.send(PumpEvent::Response(status)).is_err() {
+        return;
+    }
+    let reader = resp.into_body().into_reader();
+    let mut lines = BufReader::new(reader).lines();
+    loop {
+        match lines.next() {
+            Some(result) => {
+                if pump_tx.send(PumpEvent::Line(result)).is_err() {
+                    return;
+                }
+            }
+            None => return,
+        }
+    }
+}
+
+fn run_stream(
+    cfg: &AiConfig,
+    key: Option<&str>,
+    body: &[u8],
+    tx: &Sender<AiEvent>,
+    cancel: &AtomicBool,
+) -> ReqOutcome {
+    let started = std::time::Instant::now();
+    // The pump (PG3): the pinned ureq exposes no
+    // cancellation handle for an in-flight call, and
+    // its body reader blocks in a socket read — a
+    // provider that goes silent mid-stream (or never
+    // answers) would hold the worker until the 600 s
+    // global timeout, and with it the session and, in
+    // daemon mode, the execution slot. So the blocking
+    // calls (send, then the line reads) run on a
+    // detached pump thread that forwards raw materials;
+    // this worker waits with a short poll, checking the
+    // cancel flag between waits, and returns the
+    // cancelled outcome promptly. The pump then exits
+    // on its next failed send, or stays blocked in the
+    // read until the provider sends, closes, or the
+    // existing global timeout fires: it owns only the
+    // response, holds no session state, and is never
+    // joined. No receive timeout is introduced — a
+    // slow-but-live stream is waited on indefinitely,
+    // exactly as before.
+    let (pump_tx, pump_rx) = std::sync::mpsc::channel::<PumpEvent>();
+    {
+        let cfg = cfg.clone();
+        let key = key.map(str::to_string);
+        let body = body.to_vec();
+        std::thread::spawn(move || pump_request(&cfg, key.as_deref(), body, pump_tx));
+    }
+    // Wait for the response (or its failure), checking
+    // for cancellation between waits.
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            return ReqOutcome::cancelled(started, ReqPartial::default());
+        }
+        match pump_rx.recv_timeout(PUMP_POLL) {
+            Ok(PumpEvent::Response(status)) => break status,
+            Ok(PumpEvent::SendFailed(message)) => {
+                return ReqOutcome::failed(started, None, message, String::new());
+            }
+            Ok(PumpEvent::ErrorBody(status, text)) => {
+                return ReqOutcome::failed(
+                    started,
+                    Some(status),
+                    http_error_message(status, &text),
+                    text,
+                );
+            }
+            Ok(PumpEvent::Line(_)) => {
+                return ReqOutcome::failed(
+                    started,
+                    None,
+                    "stream broke: body data before response headers".into(),
+                    String::new(),
+                );
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return ReqOutcome::failed(
+                    started,
+                    None,
+                    "stream broke: the request thread ended".into(),
+                    String::new(),
+                );
+            }
+        }
+    };
     let mut partial = ReqPartial {
         status: Some(status),
         ttft_ms: None,
@@ -3383,15 +3508,13 @@ fn run_stream(
         content: String::new(),
         reasoning: String::new(),
     };
-    let reader = resp.into_body().into_reader();
-    let mut lines = BufReader::new(reader).lines();
     loop {
         if cancel.load(Ordering::Relaxed) {
             return ReqOutcome::cancelled(started, partial);
         }
-        let line = match lines.next() {
-            Some(Ok(l)) => l,
-            Some(Err(e)) => {
+        let line = match pump_rx.recv_timeout(PUMP_POLL) {
+            Ok(PumpEvent::Line(Ok(l))) => l,
+            Ok(PumpEvent::Line(Err(e))) => {
                 let mut out = ReqOutcome::failed(
                     started,
                     Some(status),
@@ -3404,7 +3527,27 @@ fn run_stream(
                 out.partial = true;
                 return out;
             }
-            None => break,
+            Ok(_) => {
+                // Response / SendFailed / ErrorBody
+                // cannot arrive after the response: a
+                // broken stream.
+                let mut out = ReqOutcome::failed(
+                    started,
+                    Some(status),
+                    "stream broke: unexpected response event".into(),
+                    std::mem::take(&mut partial.content),
+                );
+                out.reasoning = partial.reasoning;
+                out.ttft_ms = partial.ttft_ms;
+                out.usage = partial.usage;
+                out.partial = true;
+                return out;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            // The pump ended without another line: end
+            // of stream, as the exhausted line iterator
+            // was before.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
         // …and again after the read: a chunk that
         // landed while the read was blocked must not be

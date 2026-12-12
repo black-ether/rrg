@@ -41,7 +41,14 @@ use crate::{Selection, Turn};
 /// client/daemon combinations meet at the admission check and at
 /// the request version pre-check, and refuse cleanly in both
 /// directions instead of silently misinterpreting each other.
-const VERSION: u16 = 2;
+/// Protocol version: 2 was PG2's daemon-authority
+/// schema; 3 adds the turn identity to the daemon's
+/// event envelope (PG3) — a version-2 client could not
+/// deserialize the new envelope, so the bump keeps
+/// stale combinations refusing cleanly at admission and
+/// at the request-frame check, per the G3 rule that a
+/// schema change bumps the version.
+const VERSION: u16 = 3;
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const BUSY: &str = "the AI daemon is busy with another session";
@@ -111,20 +118,30 @@ impl HostDocument for Document {
 #[derive(Serialize, Deserialize)]
 struct SessionEvent {
     session_id: String,
+    turn_id: String,
     sequence: u64,
     event: Event,
 }
 
-/// The session supplies event identities, independently of IPC framing.
+/// The executing session supplies the event identities,
+/// independently of IPC framing: the sequence is created
+/// with the connection's session id and the pending
+/// turn's identity, and the driver — whose session
+/// adopted the same id — confirms the turn identity
+/// once it exists. Every event on the connection
+/// carries the one session identity and the turn
+/// identity of the turn it belongs to (PG3).
 struct EventSequence {
     session_id: String,
+    turn_id: String,
     next: u64,
 }
 
 impl EventSequence {
-    fn new() -> Self {
+    fn new(session_id: String) -> Self {
         Self {
-            session_id: new_session_id(),
+            turn_id: format!("{session_id}/1"),
+            session_id,
             next: 1,
         }
     }
@@ -134,6 +151,7 @@ impl EventSequence {
             stream,
             &SessionEvent {
                 session_id: self.session_id.clone(),
+                turn_id: self.turn_id.clone(),
                 sequence: self.next,
                 event,
             },
@@ -450,7 +468,13 @@ fn serve_client(mut stream: local::Stream, root: &Path, permit: Permit) -> io::R
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     write_frame(&mut stream, &Admission::Ready { version: VERSION })?;
-    let mut events = EventSequence::new();
+    // The connection's session identity is minted here,
+    // before the executing session exists — refusal
+    // events precede driver construction — and the
+    // driver adopts it below, so every event and the
+    // session log name the same session (PG3).
+    let session_id = new_session_id();
+    let mut events = EventSequence::new(session_id);
     // The version is checked on the raw frame before deserializing,
     // so a stale client's request is refused cleanly (a Failed
     // event), never silently misread: serde would otherwise ignore
@@ -518,7 +542,11 @@ fn serve_client(mut stream: local::Stream, root: &Path, permit: Permit) -> io::R
             }
         });
         let resolved = cfg.clone();
-        let mut driver = Driver::new(cfg, None, &request.system_prompt);
+        let mut driver = Driver::new_with_id(cfg, None, &request.system_prompt, events.session_id.clone());
+        // The executing session adopted the connection's
+        // identity; its turn identity is the one the
+        // pre-driver events already carried.
+        events.turn_id = driver.turn_id();
         let mut send_error = None;
         let mut interrupted = false;
         let mut timed_out = false;
@@ -565,11 +593,37 @@ fn serve_client(mut stream: local::Stream, root: &Path, permit: Permit) -> io::R
                 driver.cancel();
             }
         }
-        // The client can receive cancellation promptly. Keep the exclusive
-        // execution slot until the cancelled HTTP worker actually leaves.
+        // The client can receive cancellation promptly.
+        // The execution slot is kept until the request
+        // worker leaves — which, since PG3's pump, is
+        // within the documented release bound after
+        // cancellation even when the provider has not
+        // finished responding: release no longer waits
+        // for the provider, only for the worker.
         if (interrupted || refused) && send_error.is_none() {
             send_error = events.write(&mut stream, Event::Finished).err();
         }
+        // The daemon lifecycle's three distinct points
+        // (PG3): consumer completion — the Finished
+        // event (written below on the normal path, or
+        // above on the interrupted/refused path, where
+        // it deliberately precedes release so the
+        // consumer learns the outcome promptly); every
+        // terminal event has then been delivered and the
+        // consumer's turn is complete — a protocol
+        // signal, not transport EOF. Execution release —
+        // the request worker has left (wait_for_worker),
+        // the driver and its session are dropped (which
+        // terminates the session log: session_end, last
+        // and exactly once), and the permit drop frees
+        // the execution slot for the next connection.
+        // Session closure — this function returning: the
+        // stream is dropped and the connection ends,
+        // which the consumer observes as EOF after
+        // Finished. None of the three is inferred from
+        // another: completion is the Finished frame,
+        // release is the permit, closure is the
+        // connection's end.
         driver.wait_for_worker();
         drop(driver);
         drop(permit);
@@ -591,10 +645,10 @@ mod tests {
     #[test]
     fn daemon_event_ids_are_unique_across_sessions_and_ordered_within_each() {
         let mut bytes = Vec::new();
-        let mut first = EventSequence::new();
+        let mut first = EventSequence::new(new_session_id());
         first.write(&mut bytes, Event::Dispatched).unwrap();
         first.write(&mut bytes, Event::Finished).unwrap();
-        let mut second = EventSequence::new();
+        let mut second = EventSequence::new(new_session_id());
         second.write(&mut bytes, Event::Dispatched).unwrap();
         let mut events = Cursor::new(bytes);
         let start: SessionEvent = read_frame(&mut events).unwrap();
@@ -603,6 +657,11 @@ mod tests {
         assert_eq!((start.sequence, end.sequence, next.sequence), (1, 2, 1));
         assert_eq!(start.session_id, end.session_id);
         assert_ne!(start.session_id, next.session_id);
+        // The turn identity is distinct from the session
+        // identity and shared by the turn's events.
+        assert_eq!(start.turn_id, format!("{}/1", start.session_id));
+        assert_eq!(start.turn_id, end.turn_id);
+        assert_ne!(start.turn_id, next.turn_id);
         assert!(matches!(end.event, Event::Finished));
     }
 

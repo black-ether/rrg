@@ -386,3 +386,99 @@ fn models_fetch_surfaces_an_http_error() {
     assert!(err.contains("HTTP 401"), "the error surfaces: {err}");
     assert!(err.contains("bad key"), "the provider's message rides along: {err}");
 }
+
+/// PG3 cancellation bound, worker level: a provider
+/// that sends one chunk and then goes silent mid-stream
+/// must not hold the request worker. Before the pump,
+/// the worker blocked in the body read until the
+/// transport's 600 s global timeout; now setting the
+/// cancel flag returns it within the documented bound
+/// (asserted here at 2 s; the mechanism's granularity
+/// is a 25 ms poll).
+#[test]
+fn cancel_releases_the_worker_while_the_provider_is_silent() {
+    scrub_proxy_env();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        // Read the request (headers + body), then send
+        // headers and one chunk and go silent.
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut body_at = None;
+        while body_at.is_none() {
+            let n = stream.read(&mut chunk).unwrap();
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = find(&buf, b"\r\n\r\n") {
+                body_at = Some(pos + 4);
+            }
+        }
+        let head = String::from_utf8_lossy(&buf[..body_at.unwrap()]).to_string();
+        let len: usize = head
+            .lines()
+            .find_map(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .and_then(|v| v.trim().parse().ok())
+            })
+            .unwrap_or(0);
+        while buf.len() < body_at.unwrap() + len {
+            let n = stream.read(&mut chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+            )
+            .unwrap();
+        stream.flush().unwrap();
+        // Silent until the test releases the socket.
+        let _ = release_rx.recv_timeout(Duration::from_secs(60));
+    });
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let handle = ai::spawn_request_traced(
+        cfg(&format!("http://{addr}/v1")),
+        None,
+        gev_ai::client::request_body_bytes(
+            &cfg(&format!("http://{addr}/v1")),
+            &[ChatMessage::user("Explain.".to_string())],
+        ),
+        tx,
+        cancel.clone(),
+        None,
+    );
+    // The first chunk arrives; the stream then stalls.
+    let first = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the first chunk arrives");
+    assert!(
+        matches!(first, AiEvent::Token(ref t) if t == "partial"),
+        "first event is the streamed token: {first:?}"
+    );
+    let cancelled_at = Instant::now();
+    cancel.store(true, Ordering::Relaxed);
+    while !handle.is_finished() {
+        assert!(
+            cancelled_at.elapsed() < Duration::from_secs(2),
+            "the worker must return within the cancellation bound while the provider is silent"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let bound = cancelled_at.elapsed();
+    println!("cancel-to-worker-return: {bound:?}");
+    let _ = release_tx.send(());
+    // No terminal event follows a cancellation.
+    assert!(
+        rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "a cancelled request sends no terminal event"
+    );
+}

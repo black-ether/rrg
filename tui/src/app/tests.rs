@@ -4368,6 +4368,61 @@ fn only_session_dir(log_dir: &std::path::Path) -> PathBuf {
     entries.remove(0)
 }
 
+/// PG3 in the editor: the session log carries the
+/// panel session's own identity — the directory is
+/// named with `session.id()`, every record is stamped
+/// with it, the turn record numbers the session's
+/// first turn — and closing the session (dropping the
+/// model) terminates the log with session_end, last
+/// and exactly once.
+#[test]
+fn ai_logging_carries_the_session_identity_and_ends_once() {
+    let (url, _bodies) = ai_stub_recording(vec![ai_sse_events(&[
+        r#"{"choices":[{"delta":{"content":"Answer."}}]}"#,
+        r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2}}"#,
+    ])]);
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
+    let (home, log_dir) = ai_log_home(&url);
+    let home_env = EnvRestore::set("HOME", home.as_os_str());
+    let log_env = EnvRestore::set("GEV_AI_LOG_DIR", log_dir.as_os_str());
+    let mut m = two_root_model();
+    press(&mut m, KeyCode::Char('a'));
+    drop(home_env);
+    drop(log_env);
+    let session_id = m.ai.session.id().to_string();
+    assert!(!session_id.is_empty());
+    m.ai.input = "What does a do?".to_string();
+    m.ai.input_cursor = m.ai.input.chars().count();
+    press(&mut m, KeyCode::Enter);
+    ai_wait_idle(&mut m);
+    let session = only_session_dir(&log_dir);
+    assert!(
+        session.to_string_lossy().ends_with(&session_id),
+        "log directory named with the session identity: {session:?}"
+    );
+    let events = read_log_events(&session);
+    for event in &events {
+        assert_eq!(event["session_id"], session_id, "record identity: {event}");
+    }
+    let turn_start = events.iter().find(|e| e["kind"] == "turn_start").unwrap();
+    assert_eq!(turn_start["turn_id"], 1, "the log numbers the session's first turn");
+    assert!(
+        events.iter().all(|e| e["kind"] != "session_end"),
+        "no session_end while the session is open"
+    );
+    // Session closure: dropping the model ends the
+    // session; the log terminates with session_end.
+    drop(m);
+    let events = read_log_events(&session);
+    let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds.last(), Some(&"session_end"), "session_end is last: {kinds:?}");
+    assert_eq!(
+        kinds.iter().filter(|k| **k == "session_end").count(),
+        1,
+        "session_end exactly once: {kinds:?}"
+    );
+}
+
 #[test]
 fn ai_logging_records_a_need_round_verbatim() {
     let usage1 = serde_json::json!({

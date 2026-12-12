@@ -1362,6 +1362,227 @@ fn daemon_executes_through_its_own_proxy_environment() {
     assert_eq!(stub.dropped(), 0);
 }
 
+/// PG3 identity unification, end to end over the raw
+/// protocol: every event frame of a daemon ask carries
+/// one session identity and the turn identity
+/// `<session>/1`, and the session log the daemon wrote
+/// for the same ask carries the same session identity —
+/// its directory is named with it, every record is
+/// stamped with it, its turn record numbers the same
+/// turn — and ends with session_end, last and exactly
+/// once.
+#[cfg(unix)]
+#[test]
+fn daemon_events_and_log_share_one_session_identity() {
+    use std::io::Read as _;
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("daemon-identity", &stub, "auth = \"none\"");
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+    let log_dir = home.root.join("identity-logs");
+    let mut stream = std::os::unix::net::UnixStream::connect(daemon_socket_path(&home)).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .unwrap();
+    let read_value = |stream: &mut std::os::unix::net::UnixStream| -> serde_json::Value {
+        let mut header = [0u8; 4];
+        stream.read_exact(&mut header).unwrap();
+        let len = u32::from_be_bytes(header) as usize;
+        let mut bytes = vec![0u8; len];
+        stream.read_exact(&mut bytes).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    let admission = read_value(&mut stream);
+    assert_eq!(admission["Ready"]["version"], 3, "admission: {admission}");
+    let request = serde_json::json!({
+        "version": 3,
+        "selection": {"provider": null, "model": null},
+        "system_prompt": "",
+        "question": "what does this do?",
+        "ranges": [],
+        "breadcrumb": "",
+        "document": {"lines": ["fn alpha() {", "}"], "sections": []},
+        "assembly": null,
+        "logging": {"Directory": {"path": log_dir, "label": "identity-logs"}},
+    });
+    let bytes = serde_json::to_vec(&request).unwrap();
+    stream
+        .write_all(&(bytes.len() as u32).to_be_bytes())
+        .unwrap();
+    stream.write_all(&bytes).unwrap();
+    let mut frames = Vec::new();
+    loop {
+        let frame = read_value(&mut stream);
+        let done = frame["event"] == "Finished";
+        frames.push(frame);
+        if done {
+            break;
+        }
+    }
+    // Session closure is observable on the transport
+    // itself: after Finished, the daemon ends the
+    // connection (a read returns EOF), distinct from
+    // the completion signal the Finished frame carries.
+    let mut byte = [0u8; 1];
+    assert_eq!(
+        stream.read(&mut byte).unwrap(),
+        0,
+        "the connection closes after Finished"
+    );
+    let session_id = frames[0]["session_id"].as_str().unwrap().to_string();
+    assert!(!session_id.is_empty());
+    for frame in &frames {
+        assert_eq!(frame["session_id"], session_id, "one session identity: {frame}");
+        assert_eq!(
+            frame["turn_id"],
+            format!("{session_id}/1"),
+            "one turn identity, distinct from the session identity: {frame}"
+        );
+    }
+    // The daemon's session log for this ask: one session
+    // directory, named with the same identity.
+    let sessions: Vec<_> = std::fs::read_dir(&log_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(sessions.len(), 1, "one logged session: {sessions:?}");
+    assert!(
+        sessions[0].to_string_lossy().ends_with(&session_id),
+        "log directory named with the session identity: {:?}",
+        sessions[0]
+    );
+    let events = std::fs::read_to_string(sessions[0].join("events.jsonl")).unwrap();
+    let records: Vec<serde_json::Value> = events
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for record in &records {
+        assert_eq!(record["session_id"], session_id, "log record identity: {record}");
+    }
+    let turn_start = records
+        .iter()
+        .find(|r| r["kind"] == "turn_start")
+        .expect("the turn is logged");
+    assert_eq!(turn_start["turn_id"], 1, "the log numbers the same turn");
+    let kinds: Vec<&str> = records.iter().map(|r| r["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds.first(), Some(&"session_start"));
+    assert_eq!(kinds.last(), Some(&"session_end"), "session_end is last: {kinds:?}");
+    assert_eq!(
+        kinds.iter().filter(|k| **k == "session_end").count(),
+        1,
+        "session_end exactly once: {kinds:?}"
+    );
+}
+
+/// PG3 execution-release bound, daemon level: a
+/// provider that sends one chunk and goes silent
+/// mid-stream, and a client that disconnects (the
+/// daemon's cancel signal). The daemon must release
+/// the execution slot — observable as a fresh
+/// connection being admitted Ready instead of Busy —
+/// within the documented bound (2 s; asserted at 5 s
+/// for CI headroom), not at the transport's 600 s
+/// global timeout as before the pump.
+#[cfg(unix)]
+#[test]
+fn daemon_releases_execution_promptly_after_client_disconnect_mid_silence() {
+    use std::io::Read as _;
+    let release = Arc::new(AtomicBool::new(false));
+    let stall = release.clone();
+    let stub = start_scripted_stub_with(&[REPLY], move |_, stream, _| {
+        // Headers and one chunk, then silence until
+        // the test releases the socket.
+        if stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+            )
+            .is_err()
+            || stream.flush().is_err()
+        {
+            return false;
+        }
+        let stalled = std::time::Instant::now();
+        while !stall.load(Ordering::SeqCst) && stalled.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        true
+    });
+    let home = daemon_fixture("daemon-release-bound", &stub, "auth = \"none\"");
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+    // A client ask that will stall mid-stream.
+    let mut client = home
+        .base_command(Path::new(env!("CARGO_BIN_EXE_gev")))
+        .args(["--backend", "daemon", "what is this?"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while stub.bodies().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "the ask reaches the provider");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    // The chunk is consumed; the provider is silent now.
+    std::thread::sleep(Duration::from_millis(300));
+    let cancelled_at = std::time::Instant::now();
+    client.kill().unwrap();
+    let _ = client.wait();
+    // Poll admission: Busy while the slot is held,
+    // Ready once execution is released.
+    let socket = daemon_socket_path(&home);
+    let released_in = loop {
+        let mut probe = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        probe
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut header = [0u8; 4];
+        probe.read_exact(&mut header).unwrap();
+        let len = u32::from_be_bytes(header) as usize;
+        let mut bytes = vec![0u8; len];
+        probe.read_exact(&mut bytes).unwrap();
+        let frame: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        if frame.get("Ready").is_some() {
+            break cancelled_at.elapsed();
+        }
+        assert!(
+            cancelled_at.elapsed() < Duration::from_secs(5),
+            "execution must be released within the bound after the client disconnects"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    println!("client-disconnect-to-execution-release: {released_in:?}");
+    release.store(true, Ordering::SeqCst);
+}
+
+/// PG3's other side: no receive timeout may terminate
+/// a legitimate slow response. A provider that streams
+/// its answer in chunks seconds apart completes
+/// normally through the daemon.
+#[test]
+fn daemon_slow_stream_completes() {
+    let stub = start_scripted_stub_with(&["Slow answer."], |_, stream, response| {
+        // Split the scripted response at its SSE event
+        // boundaries and drip it, seconds apart.
+        let split = response.find("\r\n\r\n").unwrap() + 4;
+        if stream.write_all(response[..split].as_bytes()).is_err() {
+            return false;
+        }
+        let body = &response[split..];
+        for chunk in body.split_inclusive("\n\n") {
+            std::thread::sleep(Duration::from_millis(1200));
+            if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
+                return false;
+            }
+        }
+        true
+    });
+    let home = daemon_fixture("daemon-slow-stream", &stub, "auth = \"none\"");
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+    let output = home.run(&["--backend", "daemon", "what is this?"]);
+    assert!(output.status.success(), "slow ask succeeds: {}", stderr(&output));
+    assert_eq!(stdout(&output), "Slow answer.\n");
+    assert_eq!(stub.bodies().len(), 1);
+}
+
 #[test]
 fn daemon_bypasses_proxy_for_local_provider_per_its_own_no_proxy() {
     // The daemon's NO_PROXY governs: a local provider is reached
@@ -1470,7 +1691,7 @@ fn daemon_refuses_a_version_1_request_frame_cleanly() {
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let admission = read_json_frame(&mut stream);
-    assert_eq!(admission, serde_json::json!({"Ready": {"version": 2}}));
+    assert_eq!(admission, serde_json::json!({"Ready": {"version": 3}}));
     write_json_frame(
         &mut stream,
         &serde_json::json!({
@@ -1560,7 +1781,7 @@ fn daemon_executes_the_request_system_prompt() {
     write_json_frame(
         &mut stream,
         &serde_json::json!({
-            "version": 2,
+            "version": 3,
             "selection": {"provider": null, "model": null},
             "system_prompt": "HOST PROMPT PIN",
             "question": "ordinary question",
@@ -1656,20 +1877,29 @@ fn daemon_refuses_concurrent_asks_and_cancels_on_client_exit() {
         assert!(std::time::Instant::now() < deadline, "turn never cancelled");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let still_busy = home.run(&["--backend", "daemon", "second question"]);
-    assert!(stderr(&still_busy).contains("busy"), "{}", stderr(&still_busy));
+    // PG3 contract: execution release follows the
+    // worker, not the provider. The cancelled worker
+    // returns within the release bound even though the
+    // provider has not finished its response (resume
+    // is still unsent), so a follow-up ask is admitted
+    // — not refused busy — and waits on the provider;
+    // it completes once the stub is resumed and serves
+    // it. (Before PG3 the slot stayed busy until the
+    // provider finished.)
     assert_eq!(stub.bodies().len(), 1);
+    let mut next = home.base_command(exe)
+        .args(["--backend", "daemon", "second question"])
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(750));
+    assert!(
+        next.try_wait().unwrap().is_none(),
+        "the follow-up ask is admitted and waiting on the provider, not refused busy"
+    );
     resume_tx.send(()).unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(4);
-    loop {
-        let next = home.run(&["--backend", "daemon", "second question"]);
-        if next.status.success() {
-            assert_eq!(stdout(&next), format!("{REPLY}\n"));
-            break;
-        }
-        assert!(stderr(&next).contains("busy") && std::time::Instant::now() < deadline,
-            "{}", stderr(&next));
-    }
+    let next = next.wait_with_output().unwrap();
+    assert!(next.status.success(), "follow-up ask succeeds: {}", stderr(&next));
+    assert_eq!(stdout(&next), format!("{REPLY}\n"));
     assert_eq!(stub.bodies().len(), 2);
     let events = logged_events(&logs).pop().unwrap();
     assert_eq!(events.last().unwrap()["kind"], "session_end");
