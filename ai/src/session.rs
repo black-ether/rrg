@@ -371,8 +371,25 @@ pub struct CancelReport {
 /// One AI conversation's engine-owned state. Exactly
 /// one authoritative copy of each field lives here;
 /// the host keeps no shadow of any of them.
-#[derive(Default)]
 pub struct Session {
+    /// The session identity (PG3): minted at
+    /// construction — or supplied by a host that must
+    /// speak for the session before it exists (the
+    /// daemon, whose refusal events precede driver
+    /// construction) via `Session::with_id`. This one
+    /// value is the identity in the session log (the
+    /// logger is created with it) and in runtime
+    /// events; hosts keep no second id for the session.
+    id: String,
+    /// Turns committed in this session, logged or not:
+    /// the sequence the turn identity numbers. The log
+    /// turn uses the same number when a logger is
+    /// attached, so a turn's identity is one value
+    /// across its runtime events and its log records.
+    turn_seq: u64,
+    /// The committed turn currently in flight, if any:
+    /// what `turn_id` reports, independent of logging.
+    active_turn: Option<u64>,
     /// The resolved provider configuration snapshot,
     /// handed in by the host at open / provider switch
     /// (the panel's `ai_apply_provider` moments).
@@ -457,9 +474,70 @@ pub struct Session {
     log_turn_cap: bool,
 }
 
+impl Default for Session {
+    fn default() -> Session {
+        Session::new()
+    }
+}
+
 impl Session {
     pub fn new() -> Session {
-        Session::default()
+        Session::with_id(crate::ailog::new_session_id())
+    }
+
+    /// A session with a host-supplied identity: the
+    /// daemon mints the connection's id before the
+    /// executing session exists (its refusal events
+    /// precede driver construction) and hands it here,
+    /// so the events already sent and the session that
+    /// runs share one identity.
+    pub fn with_id(id: String) -> Session {
+        Session {
+            id,
+            turn_seq: 0,
+            active_turn: None,
+            config: None,
+            history: Vec::new(),
+            rx: None,
+            cancel: None,
+            worker: None,
+            cur_reasoning: String::new(),
+            cur_answer: String::new(),
+            fetch_rounds: 0,
+            must_answer: false,
+            cap_warned: false,
+            store: None,
+            log: None,
+            system_prompt: None,
+            log_turn: None,
+            log_turn_seq: 0,
+            log_req_seq: 0,
+            log_ret_seq: 0,
+            log_req_started: None,
+            log_first_event: None,
+            log_turn_error: false,
+            log_turn_cap: false,
+        }
+    }
+
+    /// The session identity: the value the session log
+    /// and the runtime events carry for this session.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The active turn's identity — session id and turn
+    /// sequence as one value (`<session>/<n>`) — while
+    /// a turn is committed; `None` between turns.
+    pub fn turn_id(&self) -> Option<String> {
+        self.active_turn.map(|n| format!("{}/{n}", self.id))
+    }
+
+    /// The identity the next committed turn will carry:
+    /// for a host speaking immediately before dispatch
+    /// (the daemon's per-connection events).
+    pub fn next_turn_id(&self) -> String {
+        format!("{}/{}", self.id, self.turn_seq + 1)
     }
 
     /// Hand in the host's resolved configuration
@@ -634,10 +712,16 @@ impl Session {
             return SendOutcome::CapWarning { est_tokens: est };
         }
         self.cap_warned = false;
-        // The send is committed: the log turn starts
-        // here, before the first request goes out.
+        // The send is committed: the turn starts here,
+        // before the first request goes out. The turn
+        // sequence advances whether or not a logger is
+        // attached — the turn identity exists in both
+        // worlds, and the log turn takes the same
+        // number when one is.
+        self.turn_seq += 1;
+        self.active_turn = Some(self.turn_seq);
         if let Some(log) = &self.log {
-            self.log_turn_seq += 1;
+            self.log_turn_seq = self.turn_seq;
             let tid = self.log_turn_seq;
             self.log_turn = Some(tid);
             self.log_req_seq = 0;
@@ -773,6 +857,7 @@ impl Session {
     /// one is open (used by `cancel` and `reset`).
     /// Session-internal since A5d.
     fn close_turn_cancelled(&mut self) {
+        self.active_turn = None;
         if let (Some(log), Some(tid)) = (self.log.clone(), self.log_turn.take()) {
             log.turn_end(tid, "cancelled");
         }
@@ -939,6 +1024,7 @@ impl Session {
     /// when the fetch cap forced the final answer,
     /// else `answered`.
     fn finish_turn_log(&mut self) {
+        self.active_turn = None;
         let (Some(log), Some(tid)) = (self.log.clone(), self.log_turn.take()) else {
             return;
         };

@@ -496,7 +496,16 @@ impl AiLogger {
     /// directory or file cannot be created — logging
     /// then simply stays off.
     pub fn create(base: &Path) -> Option<Arc<AiLogger>> {
-        let session_id = new_session_id();
+        Self::create_with_id(base, &new_session_id())
+    }
+
+    /// Create the session logger under the session's
+    /// own identity (PG3): the directory name and every
+    /// event carry `session_id` — the executing
+    /// session's id — so the log and the runtime events
+    /// name the same session with the same value.
+    pub fn create_with_id(base: &Path, session_id: &str) -> Option<Arc<AiLogger>> {
+        let session_id = session_id.to_string();
         let dir = base.join(format!("{}-{}", dir_stamp(SystemTime::now()), session_id));
         std::fs::create_dir_all(dir.join("payloads")).ok()?;
         let file = std::fs::OpenOptions::new()
@@ -1021,9 +1030,10 @@ pub fn session_start_record(
 /// wording for that failure.
 pub fn bootstrap_logger(
     base: &Path,
+    session_id: &str,
     produce: impl FnOnce() -> (Vec<Option<String>>, serde_json::Value),
 ) -> Option<Arc<AiLogger>> {
-    let logger = AiLogger::create(base)?;
+    let logger = AiLogger::create_with_id(base, session_id)?;
     let (secrets, session_start) = produce();
     for secret in &secrets {
         logger.add_secret(secret.as_deref());
@@ -1098,7 +1108,7 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&base);
-        let logger = bootstrap_logger(&base, || {
+        let logger = bootstrap_logger(&base, "bootstrap-test-session", || {
             let record = session_start_record(
                 &crate::client::AiConfig::default(),
                 "9.9",
@@ -1112,6 +1122,17 @@ mod tests {
         let events = std::fs::read_to_string(logger.session_dir().join("events.jsonl"))
             .expect("events.jsonl exists after session_start");
         assert!(events.contains("\"session_start\""), "got: {events}");
+        assert!(
+            events.contains("\"bootstrap-test-session\""),
+            "the log carries the session's own identity: {events}"
+        );
+        assert!(
+            logger
+                .session_dir()
+                .to_string_lossy()
+                .ends_with("bootstrap-test-session"),
+            "the session directory is named with the session identity"
+        );
         assert!(!events.contains("sk-test-secret"), "secret leaked: {events}");
         assert!(events.contains("[redacted]"), "redaction marked: {events}");
         drop(logger);
@@ -1129,7 +1150,7 @@ mod tests {
         std::fs::write(&file, b"not a directory").expect("blocker file written");
         let base = file.join("logs");
         let invoked = std::cell::Cell::new(false);
-        let logger = bootstrap_logger(&base, || {
+        let logger = bootstrap_logger(&base, "bootstrap-test-session", || {
             invoked.set(true);
             (Vec::new(), serde_json::json!({}))
         });

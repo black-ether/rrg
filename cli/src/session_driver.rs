@@ -54,13 +54,49 @@ pub(crate) struct Driver {
 
 impl Driver {
     pub(crate) fn new(cfg: AiConfig, store: Option<Store>, system_prompt: &str) -> Self {
-        let mut session = Session::new();
+        Self::with_session(Session::new(), cfg, store, system_prompt)
+    }
+
+    /// A driver whose session carries a host-supplied
+    /// identity (PG3): the daemon mints the connection's
+    /// id before the session exists, so the events sent
+    /// before this driver was constructed and the
+    /// session that now runs share one identity.
+    pub(crate) fn new_with_id(
+        cfg: AiConfig,
+        store: Option<Store>,
+        system_prompt: &str,
+        session_id: String,
+    ) -> Self {
+        Self::with_session(Session::with_id(session_id), cfg, store, system_prompt)
+    }
+
+    fn with_session(
+        mut session: Session,
+        cfg: AiConfig,
+        store: Option<Store>,
+        system_prompt: &str,
+    ) -> Self {
         session.set_config(cfg);
         session.set_system_prompt(system_prompt.to_string());
         if let Some(store) = store {
             session.attach_store(store);
         }
         Self { session }
+    }
+
+    /// The executing session's identity.
+    pub(crate) fn session_id(&self) -> &str {
+        self.session.id()
+    }
+
+    /// The executing session's active turn identity, or
+    /// the identity its next turn will carry before one
+    /// is committed.
+    pub(crate) fn turn_id(&self) -> String {
+        self.session
+            .turn_id()
+            .unwrap_or_else(|| self.session.next_turn_id())
     }
 
     pub(crate) fn drive(

@@ -1844,7 +1844,7 @@ impl Model {
         // it runs only after the logger has been
         // created, so an uncreatable log directory
         // causes no credential access at all (E1).
-        let Some(logger) = ailog::bootstrap_logger(&dir, || {
+        let Some(logger) = ailog::bootstrap_logger(&dir, self.ai.session.id(), || {
             let cfg = self.ai.session.config().cloned().unwrap_or_default();
             // The keys, handed over only so the logger
             // can scrub them out of anything it records.
