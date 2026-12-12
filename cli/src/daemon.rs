@@ -422,16 +422,19 @@ fn whole_target(assembly: &Assembly, lines: &[String]) -> gev_ai::context::Targe
     }
 }
 
-/// The dispatch-time freshness recheck (G3/E1): re-resolve the
-/// request's selection from a fresh checked load immediately before
-/// dispatch and compare with the initial resolution using gev-ai's
-/// freshness semantics — the daemon-side mirror of embedded mode's
-/// verify_fresh_before_dispatch. A configuration change landing
-/// between resolution and dispatch (provider, endpoint, auth,
-/// credential, model, system prompt, context policy, or a newly
-/// blocked selection) refuses here, before anything is sent. This
-/// restores no client agreement: both resolutions are the daemon's
-/// own, from its own current files.
+/// The dispatch-time freshness recheck (G3/E1, placed per E2):
+/// re-resolve the request's selection from a fresh checked load
+/// immediately before the driver dispatches and compare with the
+/// initial resolution using gev-ai's freshness semantics — the
+/// daemon-side mirror of embedded mode's
+/// verify_fresh_before_dispatch. The comparison covers exactly the
+/// fields `freshness_change` compares: the selection block, the
+/// provider name, the endpoint, the auth method, the credential
+/// reference (credential id or key env var), and the model. A
+/// change in one of those landing between resolution and dispatch
+/// refuses here, before anything is sent. This restores no client
+/// agreement: both resolutions are the daemon's own, from its own
+/// current files.
 fn recheck_fresh(root: &Path, request: &Request, resolved: &AiConfig) -> Result<(), String> {
     let fresh = resolve(root, request)?;
     if let Some(change) = gev_ai::client::freshness_change(resolved, &fresh) {
@@ -482,27 +485,11 @@ fn serve_client(mut stream: local::Stream, root: &Path, permit: Permit) -> io::R
             return events.write(&mut stream, Event::Finished);
         }
     };
-    if let Err(reason) = recheck_fresh(root, &request, &cfg) {
-        events.write(&mut stream, Event::Failed(reason))?;
-        drop(permit);
-        return events.write(&mut stream, Event::Finished);
-    }
-    // The resolved identity is reported by the executing runtime,
-    // after resolution and the freshness recheck succeed — a refusal
-    // above carries no `asking …` line, and the names are the
-    // daemon's own.
-    events.write(
-        &mut stream,
-        Event::Diagnostic(format!(
-            "gev: asking {} ({})…",
-            cfg.provider_name, cfg.model
-        )),
-    )?;
     let initial_message = assemble_first_message(&request, &cfg);
     let target = TargetInfo {
         kind: "document",
-        ranges: request.ranges,
-        breadcrumb: request.breadcrumb,
+        ranges: request.ranges.clone(),
+        breadcrumb: request.breadcrumb.clone(),
     };
     let cancel = AtomicBool::new(false);
     let done = AtomicBool::new(false);
@@ -530,30 +517,57 @@ fn serve_client(mut stream: local::Stream, root: &Path, permit: Permit) -> io::R
                 }
             }
         });
+        let resolved = cfg.clone();
         let mut driver = Driver::new(cfg, None, &request.system_prompt);
         let mut send_error = None;
         let mut interrupted = false;
         let mut timed_out = false;
-        driver.drive(
-            &request.question,
-            initial_message,
-            &target,
-            &request.document,
-            &request.logging,
-            || cancel.load(Ordering::Acquire),
-            |event| {
-                timed_out |= matches!(&event, Event::TimedOut);
-                interrupted |= matches!(&event, Event::Cancelled | Event::TimedOut);
-                send_error = events.write(&mut stream, event).err();
-                send_error.is_none()
-            },
-        );
-        if timed_out {
-            driver.cancel();
+        let mut refused = false;
+        // Dispatch-time freshness (E2 placement): the recheck runs
+        // here — after assembly, control-thread setup, and driver
+        // construction, immediately before drive — and the asking
+        // diagnostic is reported only after it succeeds, so a
+        // refusal carries no `asking …` line and the names are the
+        // verified resolution's own.
+        match recheck_fresh(root, &request, &resolved) {
+            Ok(()) => {
+                send_error = events
+                    .write(
+                        &mut stream,
+                        Event::Diagnostic(format!(
+                            "gev: asking {} ({})…",
+                            resolved.provider_name, resolved.model
+                        )),
+                    )
+                    .err();
+            }
+            Err(reason) => {
+                refused = true;
+                send_error = events.write(&mut stream, Event::Failed(reason)).err();
+            }
+        }
+        if !refused && send_error.is_none() {
+            driver.drive(
+                &request.question,
+                initial_message,
+                &target,
+                &request.document,
+                &request.logging,
+                || cancel.load(Ordering::Acquire),
+                |event| {
+                    timed_out |= matches!(&event, Event::TimedOut);
+                    interrupted |= matches!(&event, Event::Cancelled | Event::TimedOut);
+                    send_error = events.write(&mut stream, event).err();
+                    send_error.is_none()
+                },
+            );
+            if timed_out {
+                driver.cancel();
+            }
         }
         // The client can receive cancellation promptly. Keep the exclusive
         // execution slot until the cancelled HTTP worker actually leaves.
-        if interrupted && send_error.is_none() {
+        if (interrupted || refused) && send_error.is_none() {
             send_error = events.write(&mut stream, Event::Finished).err();
         }
         driver.wait_for_worker();
@@ -561,7 +575,7 @@ fn serve_client(mut stream: local::Stream, root: &Path, permit: Permit) -> io::R
         drop(permit);
         let result = match send_error {
             Some(error) => Err(error),
-            None if interrupted => Ok(()),
+            None if interrupted || refused => Ok(()),
             None => events.write(&mut stream, Event::Finished),
         };
         done.store(true, Ordering::Release);

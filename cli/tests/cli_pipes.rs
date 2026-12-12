@@ -1388,21 +1388,35 @@ fn daemon_bypasses_proxy_for_local_provider_per_its_own_no_proxy() {
 }
 
 /// The daemon endpoint path for a fixture home, replicating the
-/// production endpoint derivation (config-root key, runtime dir).
+/// production endpoint derivation exactly (config-root key, then
+/// runtime-directory selection: XDG_RUNTIME_DIR when it is absolute,
+/// a private directory — owned by the user, mode 0700 — and the
+/// socket path fits; /tmp otherwise). Selection follows the
+/// production rule, never socket existence: a client computes this
+/// path before any daemon has created the socket.
 #[cfg(unix)]
 fn daemon_socket_path(home: &TempHome) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
     let root = home.ai().parent().unwrap().canonicalize().unwrap();
     let key = &gev_ai::ailog::sha256_hex(root.as_os_str().as_bytes())[..24];
     let uid = unsafe { libc::geteuid() };
     let subdir = format!("gev-ai-{uid}");
-    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
-        let candidate = xdg.join(&subdir).join(format!("{key}.sock"));
-        if candidate.exists() {
-            return candidate;
-        }
-    }
-    PathBuf::from("/tmp").join(subdir).join(format!("{key}.sock"))
+    let socket = format!("{key}.sock");
+    let private_dir = |path: &Path| {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| {
+            meta.is_dir() && meta.uid() == uid && meta.mode() & 0o777 == 0o700
+        })
+    };
+    let root = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| {
+            path.is_absolute()
+                && private_dir(path)
+                && path.join(&subdir).join(&socket).as_os_str().len() < 104
+        })
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    root.join(subdir).join(socket)
 }
 
 #[cfg(unix)]
