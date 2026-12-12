@@ -206,3 +206,142 @@ on its own.
   [GitHub Actions run](https://github.com/black-ether/gev/actions/runs/48966091511)
 - Production code was not modified and PG3 was not begun. User
   acceptance and any merge remain Jo's decision.
+
+# E2 — 2026-12-12
+
+**Verdict** `not-yet`
+
+Targeted re-evaluation of corrective group G3 (implementation
+`eaad461`, handoff `a3b33fb`), covering only the E1 delta. E1's
+verified findings carry forward unchanged: sole authority,
+equivalence across all three context policies with structured
+document and NEED retrieval, explicit selection and zero-request
+refusals, daemon-owned proxy routing. Two of the three E1
+blockers are fully resolved and verified with the actual binaries;
+the freshness recheck exists but is placed where it cannot do its
+job, and CI is red on a diagnosed test-helper bug. No production
+code was modified and PG3 was not begun.
+
+## Resolved: protocol version (E1 finding 1)
+
+`VERSION` is 2, `Request` denies unknown fields, and
+`serve_client` checks the raw frame's version before deserializing,
+refusing with a clean `Failed` event. Re-ran the actual binary
+combinations in both directions (pre-PG2 `1fafbdf` and PG2
+`328d709` clients/daemons against the G3 binary, structured
+`--file doc.rs` ask each time):
+
+- PG2 client → G3 daemon: exit 1,
+  `gev: AI daemon: incompatible AI daemon protocol version`,
+  **0** provider requests. The silent document drop is gone.
+- Pre-PG2 client → G3 daemon: same clean refusal, **0** requests.
+- G3 client → PG2 daemon: same clean refusal at admission,
+  **0** requests. The ugly EOF error is gone.
+- G3 client → pre-PG2 daemon: same clean refusal, **0** requests.
+
+The new unit test (version-1 shape and unknown-field shape both
+fail deserialization) and the two protocol-level integration tests
+pass locally. One of those integration tests is the CI failure
+diagnosed below; the production behavior it targets is verified
+correct by the binary probes above.
+
+## Resolved: host system prompt field (E1 finding 2)
+
+`Request` carries a required `system_prompt`; the client sends its
+host prompt (`CLI_SYSTEM_PROMPT` from `ask_with_prompt`), and
+`serve_client` passes `&request.system_prompt` to `Driver::new` —
+the daemon hardcode is gone. Verified end to end with a raw
+version-2 frame carrying a non-default prompt
+(`HOST PROMPT PIN — be terse`): the provider request's system
+message is exactly that string, role `system`, one request, no
+refusal events. A normal G3 client ask sends the blank CLI prompt
+and the system message is empty, as before. The close-out now
+also corrects the G1 record that implied the field had been sent.
+
+## Not yet: freshness recheck placement (E1 finding 3)
+
+`recheck_fresh` is the right check — daemon-side re-resolution
+through the same checked load/selection/block/keyless path,
+compared with `freshness_change`, refusing with the shared
+wording and nothing sent; its unit test (resolve, change model on
+disk, named refusal; unchanged passes) executes green. But it
+runs **immediately after the initial resolution**, before the
+`asking …` diagnostic write, message assembly, target/control
+setup, `Driver::new`, and — inside `drive` — logger attachment
+and `Session::send`. That leaves essentially the whole
+resolve-to-dispatch window E1 identified still unprotected: a
+configuration change landing during assembly (arbitrarily large
+documents), a diagnostic write stalled by a slow client (5 s write
+timeout), or logger filesystem work is still silently dispatched
+under the stale resolution. A recheck adjacent to the resolution
+it rechecks only catches changes in the microseconds between the
+two loads; it does not satisfy the dispatch-time freshness
+contract, and it is not where E1's fix direction put it
+("re-resolve immediately before `driver.drive`").
+
+Move the recheck to immediately before `driver.drive` — after
+assembly, control-thread setup, and driver construction, keeping
+the diagnostic after it so a refusal still carries no `asking …`
+line. The residual window after that point (logger attach inside
+`drive`, send setup) is the same class embedded mode accepts
+after `verify_fresh_before_dispatch`, and is in fact narrower
+than embedded's verify-to-send path. A pre-send hook inside
+`drive`, after logger attachment, would be closer still but
+changes the shared driver for marginal gain and would refuse
+after `session_start` is logged; immediately-before-`drive` is
+the proportionate placement. Minor, same area: the
+`recheck_fresh` comment claims system-prompt and context-policy
+changes are caught; `freshness_change` compares neither (matching
+embedded semantics, which is fine) — the comment should not
+overclaim.
+
+## CI failure diagnosed: test-helper endpoint derivation
+
+Run 48975729404 at exact head `eaad461`: 11/12 jobs green; sole
+failure `test (ubuntu-latest)` (job 150636632333),
+`daemon_client_refuses_a_version_1_daemon_cleanly` panicking with
+`could not connect (No such file or directory)` instead of the
+incompatibility refusal. The suspected cause is **confirmed**:
+
+- Production `endpoint()` in `cli/src/daemon/unix.rs` selects
+  `XDG_RUNTIME_DIR` when it is absolute, a private (0700, owned)
+  directory, and the socket path fits — regardless of whether the
+  socket exists yet.
+- The test helper `daemon_socket_path` selects the XDG candidate
+  only `if candidate.exists()`, otherwise falls back to `/tmp`.
+- In this test no daemon is running yet, so the socket does not
+  exist: the helper returns the `/tmp` path and binds the fake
+  version-1 listener there, while the production client — on
+  GitHub's Ubuntu runners, where `XDG_RUNTIME_DIR` is a valid
+  private directory — connects under XDG and finds nothing.
+- The other two new tests start a real daemon first, so the
+  socket exists, the helper finds it, and they pass on CI.
+
+Reproduced locally exactly: the test passes with
+`XDG_RUNTIME_DIR` unset and fails with the identical
+socket-not-found panic when `XDG_RUNTIME_DIR` points at a private
+0700 directory; the other two tests pass under the same XDG
+setting. This is a test-helper bug, not a production defect — the
+binary probes above verify the refusal behavior itself. Fix:
+make `daemon_socket_path` replicate production selection
+(absolute + private-dir + length checks) instead of
+existence-based selection. Required checks must pass before
+acceptance, so this needs fixing in the same corrective pass even
+though the production code is correct.
+
+## Help text
+
+Verified: `--help` now reads
+`gev --serve-ai  serve daemon asks (the daemon resolves config itself, uses its own proxy env; restart it to pick up new settings)`.
+That states the runtime-owned contract where a user will see it;
+E1's minor documentation gap is closed.
+
+## Remaining limitations
+
+Unchanged from E1 where still applicable: Windows/macOS rest on
+CI (the stale-combination binary probes are Unix-socket; the
+admission version check is transport-independent), and
+log-directory resolution remains client-side. The freshness
+window is again established by code-order inspection; the unit
+seam proves the recheck logic, and placement is the open point,
+not the comparison itself.
