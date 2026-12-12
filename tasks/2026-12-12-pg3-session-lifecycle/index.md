@@ -186,8 +186,9 @@ gevh integration, editor driver migration, PG4+ work.
 
 ## Not verified
 
-- Remote CI for the PG3 revision: submitted on push, not
-  waited on (per R1).
+- Remote CI for the PG3 revision — run 48995006629 for
+  head fd946d8 — was queued at submission and not waited
+  on (per R1).
 - Windows/macOS behavior of the pump and the identity
   wiring: local verification is Linux-only; CI covers the
   other platforms.
