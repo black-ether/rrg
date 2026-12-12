@@ -5281,7 +5281,7 @@ fn attach_cli_logger(session: &mut Session, logging: &LogSetting) -> Option<Stri
     // runs only after the logger has been created, so
     // an uncreatable log directory causes no credential
     // access at all (E1).
-    let Some(logger) = gev_ai::ailog::bootstrap_logger(dir, || {
+    let Some(logger) = gev_ai::ailog::bootstrap_logger(dir, session.id(), || {
         let cfg = session.config().expect("the driver installs a config");
         let key = gev_ai::client::resolve_key_live(
             cfg,
