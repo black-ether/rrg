@@ -76,3 +76,186 @@ adopts it), logger creation takes the session's id, daemon
 events take the executing session's id, and the turn identity
 (session id + the session's turn sequence) rides the daemon
 event envelope and the log's turn records.
+
+## G6 (E1/R2) cancellation architecture investigation (2026-12-13)
+
+Method: source inspection of the pinned stacks plus controlled
+prototypes (`~/workspace/pg3-cancel-proto/`, one binary:
+behavior stub + four mechanism clients; raw results in
+`results.json` there). The stub logs provider-side socket
+closure with timestamps; clients self-sample /proc threads,
+fds, and RSS after a settle window. Phases: cancel before
+send (flag preset), before headers (provider delays headers
+5 s), during silent streaming (one chunk then silence), after
+partial output (two chunks then silence), after [DONE] with
+the connection held open, plus a slow legitimate stream
+(chunks 1.2 s apart) and 8× repeated silent cancellations in
+one process. "Worker return" is when the request worker
+thread finishes; "transport closure" is when the provider
+observes the socket close.
+
+### Measured results (cancel point → outcome)
+
+- **Current pump (production PG3 shape).** Worker returns at
+  the cancel point in every phase (~2–10 ms), but the
+  transport is abandoned, exactly as E1 found: preset cancel
+  still sends (1 provider request); in silent/partial phases
+  the provider socket stayed open until the client *process
+  exited* (stub CLOSE at 4,307 ms vs cancel at ~1,204 ms);
+  after [DONE] with a held-open connection the pump thread
+  and fd linger (+1 thread, +1 fd, close only at exit);
+  a completed slow stream likewise leaves the pump blocked
+  in the next read (stub STILL-OPEN). Repeated ×8: **+8
+  threads, +8 fds, +3.6 MB RSS, 8 provider sockets open
+  simultaneously**, all closing only at process exit
+  (t = 14,143 ms). Through a CONNECT proxy the abandoned
+  tunnel likewise stayed open until process exit.
+- **Direct blocking ureq (pre-PG3 shape).** No abandonment —
+  the worker owns the response and drops it — but no
+  responsiveness either: before-headers cancel noticed only
+  when headers arrived (worker return 5,011 ms); silent and
+  partial phases the worker never returned within the 6 s
+  observation window (bound is the 600 s global timeout);
+  the repeated-cancellation protocol could not complete
+  (each cycle blocks). Source inspection agrees: ureq
+  3.1.4's public API exposes no socket handle, no shutdown,
+  no cancel token; phase timeouts are deadlines, not
+  cancellation. **Transport-level cancellation is not
+  available on the pinned ureq stack.**
+- **Asynchronous transport (prototype: tokio current-thread
+  runtime on the existing worker thread; reqwest 0.12,
+  rustls, redirect policy none; the request future is raced
+  against the cancel flag and dropped on cancel).** Genuine
+  termination at every phase: preset cancel → **0 provider
+  requests** (pre-dispatch check); before-headers → worker
+  return at cancel +~10 ms, client fd/thread counts back to
+  baseline at settle (the stub detected the closure at its
+  first post-cancel write); silent streaming → worker
+  return at cancel +~10 ms and **provider-observed socket
+  close ~1 ms after the cancel point** (stub CLOSE 1,201 ms,
+  cancel ≈1,200 ms); after partial output the same;
+  [DONE] with held-open connection → the response drop at
+  [DONE] closed the connection in the same millisecond the
+  answer completed; slow stream completed fully (3 chunks,
+  3.6 s); repeated ×8 → **8/8 sockets closed at their
+  cancels, Δthreads 0, Δfds 0**, RSS +~2.1 MB one-off
+  (runtime/stack resident, flat across repeats). Through a
+  proxy the tunnel closed at the cancel point (proxy log:
+  tunnel ended 1,281 ms, cancel ≈1,280 ms).
+- **Isolated request execution (prototype: parent spawns
+  the same binary as a request child running blocking ureq;
+  cancel = kill + reap).** Genuine termination by
+  construction (the kernel closes the child's sockets):
+  spawn 1–2 ms, kill+reap under the 1 ms reporting
+  granularity, provider-observed closure at the child's
+  death in every phase, parent Δthreads/Δfds 0 across all
+  scenarios including ×8; slow stream completed; preset
+  cancel → 0 requests (parent checks before spawning).
+
+### Preservation analysis (for the async candidate)
+
+- **Proxy:** reqwest reads the same env variables by
+  default (HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY) and
+  honors NO_PROXY. One wire-visible difference, measured:
+  for a plain-http target through a proxy, ureq opens a
+  CONNECT tunnel while reqwest forwards in absolute form.
+  For https targets both CONNECT. Plain-http providers are
+  in practice local and NO_PROXY-bypassed; the difference
+  is recorded, not hidden.
+- **TLS:** rustls in both stacks (reqwest `rustls-tls`,
+  webpki roots). The abort drops the TLS session with the
+  socket. reqwest must be pinned `http1_only()`: its
+  default ALPN would negotiate HTTP/2 with some providers,
+  changing the wire protocol ureq never spoke.
+- **Credential-origin protections:** redirect policy maps
+  directly — `Policy::none()` for stored auth (production
+  rule), limited (10) otherwise; the Authorization header
+  is set explicitly per request by gev-ai in both worlds.
+- **Request equivalence:** the body is the same
+  `request_body_bytes` output; provider-visible header
+  deltas are the transport's own (reqwest sends no default
+  User-Agent where ureq sends `ureq/3.1.4` — pinnable
+  explicitly if wanted).
+- **Slow responses:** no timeouts are introduced; the
+  stream is awaited indefinitely (the pre-existing 600 s
+  global cap is a separate, pre-existing property — E1's
+  wording note applies to any comment claiming otherwise).
+- **Logging:** the worker still produces the request
+  outcome in-process, so `request_end` claiming, payloads,
+  and ordering are unchanged in shape. The process
+  candidate instead has to ship outcome facts back over a
+  pipe for the parent's logger — a new fidelity surface.
+- **Costs:** async adds tokio + reqwest (+hyper) to
+  gev-ai, the library every host links (~+2 MB resident in
+  the prototype, longer builds); a current-thread runtime
+  per request worker keeps the session architecture
+  unchanged. The process candidate adds no dependencies
+  and keeps the wire stack byte-identical (same ureq code
+  in the child), at the cost of a per-request process
+  protocol: spawn per request, the credential crossing to
+  the child (stdin pipe only, never argv/env), child-crash
+  mapping, self-spawn during updates (the locked-exe class
+  on Windows), and a worker mode in every host binary
+  (gev, gev-editor, the daemon).
+
+### Bounded abandonment (fallback, weaker guarantees stated)
+
+The pump plus every mitigation in E1's direction (b)
+(pre-send check, bounded channel, [DONE]/error termination,
+counting, a cap with admission backpressure, tracking,
+abandonment logging) still does **not** terminate the
+transport: the socket, thread, and provider operation live
+until the provider acts or the 600 s global timeout fires,
+and execution release under it can only mean "consumer
+execution plus at most N tracked abandoned transports".
+It does not meet R2's requirement of genuine local
+transport termination before execution release and is
+retained only as the documented fallback.
+
+### Recommendation
+
+Adopt the **asynchronous transport** for the request path
+(reqwest + tokio current-thread runtime scoped to the
+existing worker thread, `http1_only()`, redirect mapping
+above, pre-dispatch cancel check): it is the only
+in-process mechanism measured to terminate the transport
+at every phase, it preserves the session/worker/logging
+architecture and request equivalence, and its proxy delta
+is confined to plain-http proxying. Isolated execution is
+the credible alternative if the dependency cost is
+rejected: termination is equally genuine, but the
+request-worker process protocol is a larger architectural
+change than the transport swap.
+
+### Explicit execution-release event — design (for G7)
+
+- A new daemon protocol event, `Released`, in the existing
+  envelope (it therefore carries the connection's
+  `session_id` and `turn_id`). Protocol version bumps
+  3 → 4 (vocabulary change; stale combinations refuse
+  cleanly under the established rule).
+- Defined order on **every** path: turn events → `Finished`
+  (consumer completion: the turn's terminal state has been
+  delivered) → `Released` (execution release) → connection
+  close (session closure, observed as EOF after `Released`
+  — now distinguishable from daemon death, which shows no
+  `Released`). Refusal paths emit Failed → Finished →
+  Released (nothing was held; release is signalled so
+  consumers have one invariant order).
+- `Released` is written only after, in order: the request
+  worker has terminated, the transport has terminated
+  (with the recommended mechanism the worker's return
+  implies the socket is closed), the session log is
+  finalized (`session_end` written, via driver drop), and
+  the execution permit is dropped. It is never inferred
+  from admission; a black-box test observes it directly
+  from the frame stream, including after cancellation,
+  without consuming admission.
+- The daemon module doc gains this lifecycle as protocol
+  text (B2: named in a code comment is not documented in
+  the protocol), replacing the `serve_client` comment as
+  the normative statement.
+- Embedded mode has no wire; the correspondence is
+  documented (TurnEnded consumed = completion; drive's
+  worker-wait return = release; logger drop = closure)
+  and needs no change.

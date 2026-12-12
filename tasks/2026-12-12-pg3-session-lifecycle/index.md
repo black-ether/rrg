@@ -65,11 +65,17 @@ gevh integration, editor driver migration, PG4+ work.
 - [x] G5: Verification and close-out | tests: gev-ai 320 pass, gev-cli 150 pass + 2 ignored (bin) and all integration targets green (cli_pipes 30), gev-editor 602 pass (lib), fixture harness equivalent in all modes (local)
   - [x] S1: Full local verification (per-suite TMPDIR discipline), fixture harness equivalence in all modes, per-criterion evidence table in the close-out checked against the code.
   - [x] S2: Close out at awaiting-evaluation, push, submit CI without waiting.
-- [ ] G6 (E1/R2): Cancellation architecture investigation and corrective plan — no production changes
-  - [ ] S1: Correct the G5 close-out record (test counts per platform and target, harness baseline revision/sample count and comparison scope) and account for the outstanding lock-message discrepancy, as dated corrections.
-  - [ ] S2: Prototype and measure the candidate mechanisms — transport-level cancellation on the pinned ureq stack, an asynchronous transport with explicit cancellation, isolated request execution, bounded abandonment as fallback — across the five cancellation phases, measuring socket closure, worker termination, threads, descriptors, memory, latency, and repeated-cancellation behavior.
-  - [ ] S3: Design the explicit execution-release protocol event (session + turn identity; completion / release / closure distinct and ordered; no admission inference).
-  - [ ] S4: Present the investigation, measured evidence, recommended mechanism, and the corrective plan (G7, unimplemented) for Jojo's review; stop.
+- [x] G6 (E1/R2): Cancellation architecture investigation and corrective plan — no production changes | evidence: prototypes and results in ~/workspace/pg3-cancel-proto/ (drive.py, results.json); findings in notes.md
+  - [x] S1: Correct the G5 close-out record (test counts per platform and target, harness baseline revision/sample count and comparison scope) and account for the outstanding lock-message discrepancy, as dated corrections.
+  - [x] S2: Prototype and measure the candidate mechanisms — transport-level cancellation on the pinned ureq stack, an asynchronous transport with explicit cancellation, isolated request execution, bounded abandonment as fallback — across the five cancellation phases, measuring socket closure, worker termination, threads, descriptors, memory, latency, and repeated-cancellation behavior.
+  - [x] S3: Design the explicit execution-release protocol event (session + turn identity; completion / release / closure distinct and ordered; no admission inference).
+  - [x] S4: Present the investigation, measured evidence, recommended mechanism, and the corrective plan (G7, unimplemented) for Jojo's review; stop.
+- [ ] G7 (E1): Corrective implementation — NOT STARTED, awaiting Jojo's review of G6
+  - [ ] S1: Replace the request transport per the reviewed mechanism (async candidate: reqwest + tokio current-thread runtime on the existing worker thread, http1_only, redirect mapping, pre-dispatch cancel check, response dropped on cancel/[DONE]/error); remove the detached pump; preserve request equivalence, proxy/TLS behavior (recording the plain-http proxy delta), and logging behavior.
+  - [ ] S2: Add the Released protocol event (protocol version 4), the defined Finished → Released → EOF order on every path, the lifecycle as daemon protocol text, and client handling that can observe release without consuming admission.
+  - [ ] S3: Regression pins from E1: repeated-cancellation accumulation returns threads/fds/sockets to baseline; preset cancel sends zero provider requests; cancel-before-headers terminates the transport; [DONE]-held-open closes; slow-stream completion; proxy fixtures.
+  - [ ] S4: Align the second-daemon lock message (the outstanding §9 item accounted in the G6 corrections).
+  - [ ] S5: Correct the G4 comment overclaims (the 600 s global timeout vs "indefinitely"); full verification, fixture harness, close out at awaiting-evaluation.
 
 ## Notes
 
