@@ -1,9 +1,9 @@
 ---
 id: pg3-session-lifecycle
-status: awaiting-evaluation
+status: active
 base: ad768dc
-revision: 1
-requests: [R1]
+revision: 2
+requests: [R1, R2]
 evaluation: not-yet
 related: [shared-harness-runtime, pg1-harness-consolidation, pg2-daemon-authority]
 ---
@@ -65,6 +65,11 @@ gevh integration, editor driver migration, PG4+ work.
 - [x] G5: Verification and close-out | tests: gev-ai 320 pass, gev-cli 150 pass + 2 ignored (bin) and all integration targets green (cli_pipes 30), gev-editor 602 pass (lib), fixture harness equivalent in all modes (local)
   - [x] S1: Full local verification (per-suite TMPDIR discipline), fixture harness equivalence in all modes, per-criterion evidence table in the close-out checked against the code.
   - [x] S2: Close out at awaiting-evaluation, push, submit CI without waiting.
+- [ ] G6 (E1/R2): Cancellation architecture investigation and corrective plan — no production changes
+  - [ ] S1: Correct the G5 close-out record (test counts per platform and target, harness baseline revision/sample count and comparison scope) and account for the outstanding lock-message discrepancy, as dated corrections.
+  - [ ] S2: Prototype and measure the candidate mechanisms — transport-level cancellation on the pinned ureq stack, an asynchronous transport with explicit cancellation, isolated request execution, bounded abandonment as fallback — across the five cancellation phases, measuring socket closure, worker termination, threads, descriptors, memory, latency, and repeated-cancellation behavior.
+  - [ ] S3: Design the explicit execution-release protocol event (session + turn identity; completion / release / closure distinct and ordered; no admission inference).
+  - [ ] S4: Present the investigation, measured evidence, recommended mechanism, and the corrective plan (G7, unimplemented) for Jojo's review; stop.
 
 ## Notes
 
@@ -183,6 +188,45 @@ gevh integration, editor driver migration, PG4+ work.
     hosts; lifecycle/cancellation in the daemon, the
     request path, and the test suites) because the
     groups share files; each commit names its groups.
+
+- Corrections to the G5 close-out (2026-12-13, per E1 and R2;
+  the G5 text above stands as written and is corrected here):
+  - **Test counts.** The editor figure is a lib-only count:
+    gev-editor totals **627** (602 lib + 25 integration); PG3
+    added one lib test over PG2's 626. gev-ai **320** is the
+    Ubuntu total (297 lib + 23 integration; macOS 318,
+    Windows 317 by cfg). gev-cli bin is 150 pass + 2 ignored
+    on Linux (Windows 149 + 2); `cli_pipes` is 30 on Unix,
+    25 on Windows. CI run 48995006629 was 12/12 at `fd946d8`.
+  - **Harness baseline.** The equivalence comparison ran
+    against the PG1-era outputs (`pg1-before-*.json`,
+    recorded before PG2, samples 2), not an unnamed
+    "pre-PG2 binary" in the abstract; the comparison covers
+    provider request-body hashes and sorted log event-kind
+    sequences only — not stdout/stderr beyond the harness's
+    own assertions, identities, payloads, refusals, or
+    cancellation. The evaluator's independent re-run
+    (pre-PG3 `ff05590` vs `fd946d8`, samples 1) found the
+    same equivalence within that scope.
+  - **Lock-message discrepancy — accounted.** The accepted
+    assessment's §9 PG3 done-when included aligning the
+    daemon refusal/lock messages noted in the
+    shared-harness-runtime G1 evaluation. The `asking …`
+    ordering half was fixed in PG2. The other half — the
+    second-daemon lock error surfacing
+    `acquire_open_lock_guard`'s "another gev process is
+    updating this file" text — was omitted from this task's
+    plan and done-when (an implementer scoping miss), left
+    untouched by PG3, and not disclosed in the close-out.
+    It is carried explicitly into the corrective plan
+    (G7) below.
+  - Also noted from E1: the close-out was committed before
+    the final CLI identity fix (`fd946d8`) it describes;
+    the evaluated tree is correct, the record order was
+    not. And two wording overclaims in G4 code comments
+    ("waited on indefinitely" — the 600 s global timeout
+    still terminates longer generations) are listed for
+    correction in G7.
 
 ## Not verified
 
