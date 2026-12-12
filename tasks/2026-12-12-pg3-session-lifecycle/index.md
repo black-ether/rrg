@@ -1,6 +1,6 @@
 ---
 id: pg3-session-lifecycle
-status: active
+status: awaiting-evaluation
 base: ad768dc
 revision: 1
 requests: [R1]
@@ -49,22 +49,22 @@ gevh integration, editor driver migration, PG4+ work.
 
 ## Plan
 
-- [ ] G1: Investigation record — transport cancellation behavior and identity wiring
-  - [ ] S1: Establish from the pinned ureq 3.1.4 source and the gev-ai request path how cancellation propagates today, what blocks, and which mechanisms can bound execution release without a response-killing receive timeout; record the selected mechanism and rejected alternatives in notes.md.
-  - [ ] S2: Map every session-id minting point and consumer (logger creation, daemon event envelope, editor attach) and the current turn numbering, as the identity group's starting facts.
-- [ ] G2: Unified session identity and turn identity
-  - [ ] S1: gev-ai Session owns its identity (minted at construction; the daemon host supplies the connection's id so pre-driver events and the session share one value); expose id and current turn identity.
-  - [ ] S2: Logger creation takes the session's identity (shared bootstrap and editor attach), so the log directory, session_start, and every event carry the session's id; daemon events take the executing session's id and the turn identity.
-  - [ ] S3: Pin identity unification with tests (daemon event session_id == log session_id; turn identity distinct and consistent across a turn's events and log records; editor attach follows the same rule).
-- [ ] G3: Lifecycle observability and logging termination
-  - [ ] S1: Name and pin the daemon lifecycle points — consumer completion (Finished written after the turn's terminal state is delivered), execution release (permit released after the request worker has left), session closure (connection served to its end) — with tests observing each distinctly, including after cancellation.
-  - [ ] S2: Audit logging termination in all three hosts; the editor gains an explicit, exactly-once session_end at session close; tests assert session_end is last and exactly once per log.
-- [ ] G4: Responsive cancellation with a verified release bound
-  - [ ] S1: Implement the mechanism selected in G1 so a cancelled request's worker returns promptly even when the provider is silent mid-stream, without any new receive timeout on the response body.
-  - [ ] S2: Measure the cancel-to-execution-release bound against controlled fixtures (silent provider; slow-but-legitimate stream completes) and document the bound and its mechanism in code and the task record.
-- [ ] G5: Verification and close-out
-  - [ ] S1: Full local verification (per-suite TMPDIR discipline), fixture harness equivalence in all modes, per-criterion evidence table in the close-out checked against the code.
-  - [ ] S2: Close out at awaiting-evaluation, push, submit CI without waiting.
+- [x] G1: Investigation record — transport cancellation behavior and identity wiring | evidence: notes.md (ureq 3.1.4 sources; ai/src/client.rs request path)
+  - [x] S1: Establish from the pinned ureq 3.1.4 source and the gev-ai request path how cancellation propagates today, what blocks, and which mechanisms can bound execution release without a response-killing receive timeout; record the selected mechanism and rejected alternatives in notes.md.
+  - [x] S2: Map every session-id minting point and consumer (logger creation, daemon event envelope, editor attach) and the current turn numbering, as the identity group's starting facts.
+- [x] G2: Unified session identity and turn identity | tests: gev-ai 297 lib + integration green, daemon identity integration test, editor identity test (local)
+  - [x] S1: gev-ai Session owns its identity (minted at construction; the daemon host supplies the connection's id so pre-driver events and the session share one value); expose id and current turn identity.
+  - [x] S2: Logger creation takes the session's identity (shared bootstrap and editor attach), so the log directory, session_start, and every event carry the session's id; daemon events take the executing session's id and the turn identity.
+  - [x] S3: Pin identity unification with tests (daemon event session_id == log session_id; turn identity distinct and consistent across a turn's events and log records; editor attach follows the same rule).
+- [x] G3: Lifecycle observability and logging termination | tests: identity test closure assertions, editor termination test, PG1 CLI evidence carried (local)
+  - [x] S1: Name and pin the daemon lifecycle points — consumer completion (Finished written after the turn's terminal state is delivered), execution release (permit released after the request worker has left), session closure (connection served to its end) — with tests observing each distinctly, including after cancellation.
+  - [x] S2: Audit logging termination in all three hosts; the editor gains an explicit, exactly-once session_end at session close; tests assert session_end is last and exactly once per log.
+- [x] G4: Responsive cancellation with a verified release bound | tests: worker bound 30 ms and daemon release 52 ms measured locally against silent-provider fixtures; slow-stream completion (local)
+  - [x] S1: Implement the mechanism selected in G1 so a cancelled request's worker returns promptly even when the provider is silent mid-stream, without any new receive timeout on the response body.
+  - [x] S2: Measure the cancel-to-execution-release bound against controlled fixtures (silent provider; slow-but-legitimate stream completes) and document the bound and its mechanism in code and the task record.
+- [x] G5: Verification and close-out | tests: gev-ai 320 pass, gev-cli 150 pass + 2 ignored (bin) and all integration targets green (cli_pipes 30), gev-editor 602 pass (lib), fixture harness equivalent in all modes (local)
+  - [x] S1: Full local verification (per-suite TMPDIR discipline), fixture harness equivalence in all modes, per-criterion evidence table in the close-out checked against the code.
+  - [x] S2: Close out at awaiting-evaluation, push, submit CI without waiting.
 
 ## Notes
 
@@ -80,3 +80,118 @@ gevh integration, editor driver migration, PG4+ work.
   timeout and holds no session state. No receive timeout is added.
 - PG2 closed and archived before this task opened (E3 accept;
   `tasks/archive/2026-12-12-pg2-daemon-authority/`).
+- Close-out — per-criterion evidence (checked against the code
+  at submission):
+  - **Unified session identity.** Implementation: `Session`
+    owns `id` (ai/src/session.rs: minted in `Session::new`,
+    adopted via `Session::with_id`); `AiLogger::create_with_id`
+    and the shared `bootstrap_logger(base, session_id, …)`
+    (ai/src/ailog.rs), called with `session.id()` by the CLI
+    (`attach_cli_logger`) and the editor (`ai_log_ensure`);
+    the daemon mints the connection id in `serve_client`,
+    `Driver::new_with_id` adopts it, and `EventSequence`
+    stamps it on every event (cli/src/daemon.rs). Evidence:
+    `daemon_events_and_log_share_one_session_identity`
+    (cli/tests/cli_pipes.rs) — every frame's session_id equals
+    the log directory's suffix and every log record's
+    session_id; the editor test
+    `ai_logging_carries_the_session_identity_and_ends_once`
+    (tui/src/app/tests.rs) — same rule for the panel session.
+  - **Distinct turn identity.** Implementation: the session's
+    unconditional `turn_seq` (incremented at every committed
+    send, logged or not), `Session::turn_id()` =
+    `<session>/<n>`; daemon events carry `turn_id`
+    (`SessionEvent.turn_id`); log turn records carry the same
+    number (`turn_id` field in ailog turn records, payload
+    names t<n>-… unchanged). The daemon protocol version
+    bumped 2 → 3 for the envelope addition, per the G3 rule
+    that a schema change bumps the version; stale
+    combinations still refuse cleanly (the version-1 tests
+    updated to expect admission version 3). Evidence: the
+    identity test asserts every frame's turn_id is
+    `<session>/1`, distinct from the session id, and the
+    log's turn_start numbers turn 1;
+    `daemon_event_ids_are_unique_across_sessions_and_ordered_within_each`
+    pins turn identity at the unit level.
+  - **Consumer completion / execution release / session
+    closure, distinctly observable.** Implementation: the
+    three points are named in `serve_client`
+    (cli/src/daemon.rs) — completion is the Finished frame
+    (on the interrupted path it is written before release,
+    deliberately, so the consumer learns the outcome
+    promptly); release is `wait_for_worker` + driver drop
+    + permit drop; closure is `serve_client` returning
+    (stream drop). Evidence: the identity test observes
+    completion (Finished frame) and closure (EOF read
+    after Finished) separately; release is observed by
+    the admission probe in
+    `daemon_releases_execution_promptly_after_client_disconnect_mid_silence`
+    (Busy → Ready) and by the follow-up ask served in
+    `daemon_refuses_concurrent_asks_and_cancels_on_client_exit`.
+  - **Responsive cancellation, documented bound.**
+    Implementation: `pump_request` / `PumpEvent` /
+    `PUMP_POLL` (ai/src/client.rs) — a detached pump
+    thread owns the blocking send and line reads; the
+    worker polls at 25 ms and returns the cancelled
+    outcome promptly; no receive timeout added (the
+    slow-stream path waits indefinitely, as before).
+    Documented bound: **2 seconds** from cancellation
+    taking effect to execution release (stated at
+    `PUMP_POLL`). Measured locally: cancel-to-worker-
+    return **30 ms** (`cancel_releases_the_worker_while_the_provider_is_silent`,
+    ai/tests/ai_client.rs, asserted < 2 s);
+    client-disconnect-to-daemon-release **52 ms**
+    (cli_pipes release test, asserted < 5 s for CI
+    headroom). No-timeout evidence:
+    `daemon_slow_stream_completes` — chunks 1.2 s apart
+    complete normally through the daemon.
+  - **Logging termination.** Implementation: `AiLogger`
+    session_end is exactly-once guarded and written on
+    drop (ai/src/ailog.rs); hosts end the session by
+    ending the logger's ownership (CLI run end, daemon
+    driver drop, editor model drop). Evidence: the
+    daemon identity test and the editor identity test
+    both assert session_end is the last record and
+    occurs exactly once (and that none appears while
+    the editor session is open); the CLI embedded case
+    is PG1-proven and re-verified by the fixture
+    harness's identical log event sequences.
+  - **PG1/PG2 preservation.** Fixture harness: provider
+    fingerprints and log event sequences byte-identical
+    to the pre-PG2 binary in embedded, cold-daemon, and
+    warm-daemon modes. Embedded behavior otherwise
+    unchanged except the two intended deltas: its logs
+    now carry the session's own id by construction
+    (same value the logger minted before — the CLI
+    session is the logger's only consumer), and its
+    cancellation is prompt under provider silence
+    (the pump), where it previously waited for the
+    next chunk.
+  - **Contract change recorded:** the pre-PG3
+    concurrency test expected the execution slot to
+    stay busy until the *provider* finished its
+    response after a cancellation. PG3's release
+    criterion supersedes that expectation: release
+    follows the worker, which now returns within the
+    bound regardless of the provider. The test
+    (`daemon_refuses_concurrent_asks_and_cancels_on_client_exit`)
+    was updated to assert admission-without-completion
+    before the provider resumes, and completion after;
+    its log assertions (turn_end cancelled, session_end
+    last, request_end cancelled) are unchanged.
+  - Commits are grouped by area (identity in gev-ai +
+    hosts; lifecycle/cancellation in the daemon, the
+    request path, and the test suites) because the
+    groups share files; each commit names its groups.
+
+## Not verified
+
+- Remote CI for the PG3 revision: submitted on push, not
+  waited on (per R1).
+- Windows/macOS behavior of the pump and the identity
+  wiring: local verification is Linux-only; CI covers the
+  other platforms.
+- The editor's production exit path was verified through
+  the model-drop test seam (the same drop chain `main`
+  returns through), not by driving the real binary to
+  quit.
